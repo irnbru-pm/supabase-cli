@@ -1,4 +1,10 @@
 AccessTokenRequiredError
+ApiCommandNetworkError
+ApiCommandOperationFailedError
+ApiCommandStatusError
+ApiCommandUnexpectedResponseError
+ApiCommandUsageError
+ApiCommandWaitTimeoutError
 ApiMaxRetriesError
 BackupListNetworkError
 BackupListUnexpectedStatusError
@@ -318,6 +324,11 @@ InvalidProjectRefError
 InvalidRemoteProjectIdError
 InvalidSecretPairError
 InvalidServiceVersionTagError
+IssuesChecksUnavailableError
+IssuesFailOnError
+IssuesHealthAuthorizationError
+IssuesHealthUnsupportedError
+IssuesOutputFlagUnsupportedError
 KongReloadError
 LinkApiKeysNetworkError
 LinkAuthTokenError
@@ -449,7 +460,6 @@ RemoteJwksError
 RemovedSurfaceError
 ResetLocalDbFailedError
 ResetLocalDbNotRunningError
-ResetReplicationSlotsError
 RestartServicesError
 SecretsEnvFileOpenError
 SecretsEnvFileParseError
@@ -471,6 +481,8 @@ ServeLocalDbNotRunningError
 ServiceVersionNotFoundError
 ServicesEnvNotSupportedError
 ShadowDbError
+SkillDisplayOutputFlagUnsupportedError
+SkillTopicNotFoundError
 SnippetsDownloadNetworkError
 SnippetsDownloadUnexpectedStatusError
 SnippetsEnvNotSupportedError
@@ -526,6 +538,7 @@ StackStorageUnavailableError
 StartBackupVolumeExistsError
 StartConfigLoadError
 StartInvalidConfigError
+StartPostgresMajorMismatchError
 StartSnippetsDirectoryError
 StartWorkdirError
 StatusConfigLoadError

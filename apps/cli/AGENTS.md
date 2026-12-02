@@ -24,6 +24,9 @@ src/commands/<command>/
   <command>.errors.ts    # domain errors
 ```
 
+Generated Management API commands have no folder of their own; the generated
+[`src/commands/api/generated.md`](src/commands/api/generated.md) is their per-command reference.
+
 Register every command in `src/cli/root.ts`. Keep `.format.ts` and `.encoders.ts` pure. Handler
 phase spans are named `<command>.<phase>`; see the root tracing rule. Read `src/shared/` and the
 command-level infrastructure under
@@ -221,6 +224,10 @@ link project and organization identity after the link write (including branch-li
 stack-started after health succeeds, and upgrade-suggested billing-gate events with their existing
 envelope and payload semantics. Use the catalog and the telemetry tests for the complete current
 event contract.
+
+Telemetry opt-out: every send goes through the `Analytics` layer, every reader and writer of
+`telemetry.json` resolves it from `TelemetryRuntime.configDir`, and event and group properties
+carry no user-chosen names.
 
 ## Error classification
 
