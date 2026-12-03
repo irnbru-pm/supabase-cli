@@ -1,3 +1,4 @@
+#include "IrnBruHelperRequirement.h"
 // The helper authenticates this executable. Only the bundled child inherits
 // the credential socket. The Go worker is never an XPC peer.
 #import <Foundation/Foundation.h>
@@ -36,8 +37,8 @@ static bool installed(NSString *executable) {
 static NSData *exchange(NSData *payload) {
     const char *service = "dev.mxcl.irnbru." TOOL "-approval";
     xpc_connection_t peer = xpc_connection_create_mach_service(service, nullptr, 0);
-    const char *rule = "anchor apple generic and identifier \"dev.mxcl.irnbru.helper\" and certificate leaf[subject.OU] = ZU76A67LGU and ! entitlement[\"com.apple.security.get-task-allow\"] exists";
-    if (!peer || xpc_connection_set_peer_code_signing_requirement(peer, rule)) return nil;
+
+    if (!peer || irnbru_require_helper(peer)) return nil;
     xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
         if (xpc_get_type(event) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool(event, "review")) fprintf(stderr, "IrnBru: human approval required\n");
     });
