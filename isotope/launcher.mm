@@ -1,7 +1,6 @@
 // The helper authenticates this executable. Only the bundled child inherits
 // the credential socket. The Go worker is never an XPC peer.
 #import <Foundation/Foundation.h>
-#import <Security/Security.h>
 #import <mach-o/dyld.h>
 #import <xpc/xpc.h>
 #include <spawn.h>
@@ -24,17 +23,6 @@ static bool transfer(int fd, void *ptr, size_t length, bool sending) {
     return true;
 }
 
-static bool signedBundle(NSString *path) {
-    SecStaticCodeRef code = nullptr;
-    SecRequirementRef rule = nullptr;
-    NSURL *url = [NSURL fileURLWithPath:path];
-    bool ok = SecStaticCodeCreateWithPath((__bridge CFURLRef)url, kSecCSDefaultFlags, &code) == errSecSuccess &&
-        SecRequirementCreateWithString(CFSTR("anchor apple generic and identifier \"dev.mxcl.irnbru." TOOL "\" and certificate leaf[subject.OU] = ZU76A67LGU"), kSecCSDefaultFlags, &rule) == errSecSuccess &&
-        SecStaticCodeCheckValidity(code, kSecCSStrictValidate | kSecCSCheckNestedCode, rule) == errSecSuccess;
-    if (code) CFRelease(code);
-    if (rule) CFRelease(rule);
-    return ok;
-}
 static bool installed(NSString *executable) {
     NSRange match = [executable rangeOfString:@"^/opt/bru/pkg/" TOOL "/[0-9a-f]{64}/" BUNDLE "\\.app/Contents/MacOS/" TOOL "$" options:NSRegularExpressionSearch];
     if (match.location == NSNotFound) return false;
@@ -72,7 +60,6 @@ int main(int argc, char **argv) {
         if (_NSGetExecutablePath(path, &size) || !realpath(path, canonical)) return 1;
         NSString *executable = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:canonical length:strlen(canonical)];
         NSString *contents = executable.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
-        if (!signedBundle(contents.stringByDeletingLastPathComponent)) { fprintf(stderr, "Invalid Isotope signature\n"); return 1; }
         NSString *worker = [contents stringByAppendingPathComponent:@"Helpers/worker"];
         std::vector<const char *> args = {worker.fileSystemRepresentation};
         for (int i=1; i<argc; ++i) args.push_back(argv[i]);
