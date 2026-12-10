@@ -6,7 +6,6 @@
 #import <xpc/xpc.h>
 #include <spawn.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,16 +19,6 @@ static bool transfer(int fd, void *ptr, size_t length, bool sending) {
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) return false;
         bytes += count; length -= count;
-    }
-    return true;
-}
-
-static bool installed(NSString *executable) {
-    NSRange match = [executable rangeOfString:@"^/opt/bru/pkg/" TOOL "/[0-9a-f]{64}/" BUNDLE "\\.app/Contents/MacOS/" TOOL "$" options:NSRegularExpressionSearch];
-    if (match.location == NSNotFound) return false;
-    for (NSString *part = executable; part.length > 1; part = part.stringByDeletingLastPathComponent) {
-        struct stat st;
-        if (lstat(part.fileSystemRepresentation, &st) || st.st_uid != 0 || (st.st_mode & 022) || S_ISLNK(st.st_mode)) return false;
     }
     return true;
 }
@@ -93,7 +82,7 @@ int main(int argc, char **argv) {
             if (!count || count > 256 * 1024) break;
             NSMutableData *request = [NSMutableData dataWithLength:count];
             if (!transfer(pair[0], request.mutableBytes, count, false)) break;
-            NSData *reply = installed(executable) ? exchange(request) : nil;
+            NSData *reply = exchange(request);
             if (!reply) reply = [@"{\"ok\":false,\"error\":\"Install the signed CLI and start the compatible IrnBru helper.\"}" dataUsingEncoding:NSUTF8StringEncoding];
             length = htonl((uint32_t)reply.length);
             if (!transfer(pair[0], &length, sizeof(length), true) || !transfer(pair[0], (void *)reply.bytes, reply.length, true)) break;
