@@ -96,13 +96,12 @@ export const storageCpCommand = Command.make("cp", config).pipe(
     Effect.gen(function* () {
       // A non-uint `--jobs` never reaches here: `Flag.mapTryCatch` rejects it at parse time.
       yield* requiredExperimentalAccess.check;
-      const telemetryFlags = {
-        recursive: flags.recursive,
-        cacheControl: flags.cacheControl,
-        contentType: flags.contentType,
-        jobs: flags.jobs,
-      };
-      return yield* storageCp(flags).pipe(withCommandTelemetry({ flags: telemetryFlags }));
+      return yield* storageCp(flags).pipe(
+        withCommandTelemetry({
+          flags,
+          config,
+        }),
+      );
     }).pipe(withJsonErrorHandling),
   ),
   Command.provide(storageGatewayRuntimeLayer(["storage", "cp"])),

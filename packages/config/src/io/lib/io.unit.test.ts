@@ -128,7 +128,7 @@ describe("config io", () => {
             db: {
               major_version: 16,
             },
-            experimental: { stack: true },
+            experimental: { stack: { enabled: true } },
           }),
         );
 
@@ -136,7 +136,7 @@ describe("config io", () => {
         expect(loaded.format).toBe("json");
         expect(loaded.config.project_id).toBe("abc123");
         expect(loaded.config.db.major_version).toBe(16);
-        expect(loaded.config.experimental.stack).toBe(true);
+        expect(loaded.config.experimental.stack?.enabled).toBe(true);
         expect(loaded.config.api.enabled).toBe(true);
       }),
     ));
@@ -486,8 +486,8 @@ describe("config io", () => {
 [db]
 major_version = 16
 
-[experimental]
-stack = true
+[experimental.stack]
+enabled = true
 `,
         );
 
@@ -687,8 +687,8 @@ stack = true
 [db]
 major_version = 16
 
-[experimental]
-stack = true
+[experimental.stack]
+enabled = true
 `,
         );
 
@@ -794,7 +794,8 @@ stack = true
         expect(loaded?.format).toBe("toml");
         expect(loaded?.config.project_id).toBe("toml-ref");
         expect(loaded?.config.db.major_version).toBe(16);
-        expect(loaded?.config.experimental.stack).toBe(true);
+        // The legacy boolean form decodes to the table form.
+        expect(loaded?.config.experimental.stack).toEqual({ enabled: true });
       }),
     ));
 
@@ -2600,6 +2601,23 @@ project_id = "stagingrefaaaaaaaaaa"
     const decode = Schema.decodeUnknownSync(CliConfigSchema);
     expect(() => decode({ experimental: { orioledb_version: "" } })).not.toThrow();
     expect(() => decode({ experimental: { orioledb_version: "17.0.1.084-orioledb" } })).toThrow();
+  });
+
+  test("the config schema bounds heap_mb and accepts it only for pg-meta, Storage and Studio", () => {
+    const decode = (toml: string) =>
+      Schema.decodeSync(CliConfigSchema)(SmolToml.parse(toml), {
+        onExcessProperty: "error",
+      });
+    expect(
+      decode("[experimental.stack]\nenabled = true\n[experimental.stack.pgmeta]\nheap_mb = 1024\n")
+        .experimental.stack,
+    ).toEqual({ enabled: true, pgmeta: { heap_mb: 1024 } });
+    for (const heap of ["63", "65537", "1.5", '"1GiB"']) {
+      expect(() => decode(`[experimental.stack.studio]\nheap_mb = ${heap}\n`)).toThrow(
+        /\["studio"\]\["heap_mb"\]/u,
+      );
+    }
+    expect(() => decode("[experimental.stack.auth]\nheap_mb = 1024\n")).toThrow(/auth/u);
   });
 
   test.each([

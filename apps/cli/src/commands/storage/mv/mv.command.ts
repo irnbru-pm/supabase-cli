@@ -41,10 +41,12 @@ export const storageMvCommand = Command.make("mv", config).pipe(
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       yield* requiredExperimentalAccess.check;
-      const telemetryFlags = {
-        recursive: flags.recursive,
-      };
-      return yield* storageMv(flags).pipe(withCommandTelemetry({ flags: telemetryFlags }));
+      return yield* storageMv(flags).pipe(
+        withCommandTelemetry({
+          flags,
+          config,
+        }),
+      );
     }).pipe(withJsonErrorHandling),
   ),
   Command.provide(storageGatewayRuntimeLayer(["storage", "mv"])),

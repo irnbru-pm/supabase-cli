@@ -41,10 +41,12 @@ export const storageLsCommand = Command.make("ls", config).pipe(
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       yield* requiredExperimentalAccess.check;
-      const telemetryFlags = {
-        recursive: flags.recursive,
-      };
-      return yield* storageLs(flags).pipe(withCommandTelemetry({ flags: telemetryFlags }));
+      return yield* storageLs(flags).pipe(
+        withCommandTelemetry({
+          flags,
+          config,
+        }),
+      );
     }).pipe(withJsonErrorHandling),
   ),
   Command.provide(storageGatewayRuntimeLayer(["storage", "ls"])),
