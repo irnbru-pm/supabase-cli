@@ -19,6 +19,11 @@ import {
   OutputFlag,
   globalFlagValues,
 } from "../command-internal/global-flags.ts";
+import { agentDetected } from "../command-internal/agent-mode.ts";
+import {
+  isMissingLoginError,
+  resolveRelayArmForHint,
+} from "../command-internal/agent-signup-hint.ts";
 import { removedFlag, type RemovedSurfaceError } from "../command-internal/removed-command.ts";
 import { ProcessControl } from "../shared/runtime/process-control.service.ts";
 import {
@@ -58,6 +63,7 @@ import {
   InvalidOutputFormatError,
   invalidOutputFormatMessage,
 } from "../command-internal/output-formats.ts";
+import { OutputFlagPolicy } from "../command-internal/output-flag-policy.ts";
 import { TelemetryOutputFormat } from "./telemetry-output-format.service.ts";
 import { IdentityStitch } from "../command-internal/identity-stitch.ts";
 import { BOOLEAN_FLAG_VALUES } from "../shared/cli/agent-output.ts";
@@ -93,19 +99,13 @@ function processControlledFailureActionability(command: string): CliErrorActiona
 interface CommandTelemetryOptions<Flags extends Record<string, unknown> = never> {
   readonly analytics?: boolean;
   readonly flags?: Flags;
-  // Flag names (kebab-case) whose values are safe to log verbatim. Boolean flag values are always
-  // passed through regardless of this list.
-  readonly safeFlags?: ReadonlyArray<string>;
   // Declarations supply canonical names, aliases, and choice disclosure. Arguments and values
   // outside this config do not supply flag values.
   // Telemetry records parsed choice values verbatim. Only use choices whose mapped values are safe to disclose.
   readonly config?: Readonly<Record<string, Param.Any>>;
   // Parser config for alias recognition only. Does not change how parsed values are disclosed.
   readonly aliasConfig?: Command.Config;
-  // The `-o`/`--output` values this command accepts. Defaults to the resource-command set; `db
-  // query` overrides with `json|table|csv`. The shared global `OutputFlag` accepts the union of
-  // every command's values, so this re-validates against the command's own narrower set. See
-  // `output-formats.ts`.
+  // Compatibility override for commands without a registered legacy output policy.
   readonly outputFormats?: ReadonlyArray<string>;
   /* Set by `--exit-code` commands: a process exit 2 on success means differences were found. */
   readonly exitCodeTwoIsResult?: boolean;
@@ -488,7 +488,7 @@ function withCommandTracingImplementation() {
 function withCommandAnalyticsImplementation<Flags extends Record<string, unknown>>(
   options?: CommandTelemetryOptions<Flags>,
 ) {
-  const safeFlagSet = new Set(options?.safeFlags ?? []);
+  const safeFlagSet = new Set<string>();
   const declarations = options?.config === undefined ? undefined : flagDeclarations(options.config);
   for (const flag of declarations?.values() ?? []) {
     if (Context.getOption(flag.annotations, RecordTelemetryValue).pipe(Option.contains(true)))
@@ -613,6 +613,22 @@ function withCommandAnalyticsImplementation<Flags extends Record<string, unknown
                 )
               : {};
 
+        // Must run before the events below, so they carry the arm and the exposure event names
+        // this command.
+        const failedError =
+          failureCause === undefined
+            ? undefined
+            : Option.getOrUndefined(Cause.findErrorOption(failureCause));
+        if (isMissingLoginError(failedError) && (yield* agentDetected)) {
+          yield* resolveRelayArmForHint({ error: failedError }).pipe(
+            withAnalyticsContext(captureContext),
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              () => Effect.void,
+            ),
+          );
+        }
+
         if (entitlement !== undefined) {
           yield* analytics
             .capture(EventUpgradeSuggested, {
@@ -692,7 +708,15 @@ export function withCommandTelemetry<Flags extends Record<string, unknown>>(
 export function withCommandTelemetry<Flags extends Record<string, unknown>>(
   options?: CommandTelemetryOptions<Flags>,
 ) {
-  const allowed = options?.outputFormats ?? RESOURCE_OUTPUT_FORMATS;
+  const validate = Effect.gen(function* () {
+    const policy = yield* Effect.serviceOption(OutputFlagPolicy);
+    if (Option.isSome(policy)) {
+      // Unsupported output is delivered and recorded as a command failure by the executor.
+      if ("accepts" in policy.value) yield* validateOutputFormat(policy.value.accepts);
+    } else {
+      yield* validateOutputFormat(options?.outputFormats ?? RESOURCE_OUTPUT_FORMATS);
+    }
+  });
   const instrument =
     options?.analytics === false
       ? withCommandTracingImplementation()
@@ -700,8 +724,22 @@ export function withCommandTelemetry<Flags extends Record<string, unknown>>(
   return <A, E, R>(self: Effect.Effect<A, E, R>) =>
     // Validate the `-o` enum before instrumentation runs the handler, so a rejected flag fails
     // without emitting a `cli_command_executed` event.
-    Effect.andThen(
-      validateOutputFormat(allowed),
-      instrument(Effect.andThen(rejectRemovedGlobalFlags, self)),
-    );
+    Effect.andThen(validate, instrument(Effect.andThen(rejectRemovedGlobalFlags, self)));
 }
+
+/**
+ * Records a failure from before the handler ran, outside `withCommandTelemetry`, as the command's
+ * `cli_command_executed`. It never fails. Flag rejections are skipped: the event records `cause`.
+ * Sends nothing for `analytics: false`, as `withCommandTelemetry` does.
+ */
+export const recordFailureBeforeHandler = <E, Flags extends Record<string, unknown> = never>(
+  cause: Cause.Cause<E>,
+  options?: CommandTelemetryOptions<Flags>,
+) =>
+  options?.analytics === false
+    ? Effect.void
+    : Effect.failCause(cause).pipe(
+        withCommandAnalyticsImplementation(options),
+        Effect.exit,
+        Effect.asVoid,
+      );

@@ -12,20 +12,30 @@ import {
   type Stdio,
 } from "effect";
 import { Command, type Param } from "effect/cli";
+import { GLOBAL_OUTPUT_FORMATS, OutputFlag } from "./global-flags.ts";
+import type { OutputFormat } from "../shared/output/types.ts";
 
 import { renderGlamourTable } from "../output/glamour-table.ts";
 import { TerminalResponse } from "../shared/cli/terminal-response.service.ts";
 import { failureBesideClosedStdout, ignoreStdoutClosed } from "../shared/output/errors.ts";
-import { withJsonErrorHandling } from "../shared/output/json-error-handling.ts";
 import { normalizeCliError } from "../shared/output/normalize-error.ts";
 import { Output } from "../shared/output/output.service.ts";
-import type { ProcessControl } from "../shared/runtime/process-control.service.ts";
+import { ProcessControl } from "../shared/runtime/process-control.service.ts";
 import type { CommandRuntime } from "../shared/runtime/command-runtime.service.ts";
 import type { Analytics } from "../shared/telemetry/analytics.service.ts";
+import {
+  rejectUnsupportedOutputFlag,
+  type UnsupportedOutputFlagError,
+} from "./output-flag-policy.ts";
+import { agentDetected } from "./agent-mode.ts";
+import { emitAgentSignupHint, isMissingLoginError } from "./agent-signup-hint.ts";
 import type { InvalidOutputFormatError } from "./output-formats.ts";
 import { requireHostedMutationConsent } from "./hosted-consent/hosted-consent.ts";
 import type { RemovedSurfaceError } from "./removed-command.ts";
-import { withCommandTelemetry } from "../telemetry/command-telemetry.ts";
+import {
+  recordFailureBeforeHandler,
+  withCommandTelemetry,
+} from "../telemetry/command-telemetry.ts";
 import { CommandProject } from "./command-project.service.ts";
 import { LinkedProjectCache } from "../telemetry/linked-project-cache.service.ts";
 import { TelemetryState } from "../telemetry/telemetry-state.service.ts";
@@ -34,6 +44,8 @@ export interface TableData {
   readonly headers: ReadonlyArray<string>;
   readonly rows: ReadonlyArray<ReadonlyArray<string>>;
 }
+
+type StdoutText = string | (() => string);
 
 interface CommandUXShape {
   /** Builds and writes a table only in text mode. */
@@ -50,9 +62,9 @@ interface CommandUXShape {
   ) => Effect.Effect<void>;
   /** Same suppression policy as writeStderr; appends a newline when emitted. */
   readonly writeStderrLine: CommandUXShape["writeStderr"];
-  /** Writes text unchanged in text mode and writes nothing in machine modes. */
-  readonly writeStdout: (text: string) => Effect.Effect<void>;
-  /** Appends a newline in text mode and writes nothing in machine modes. */
+  /** Writes text unchanged. A callback runs only when this effect runs in text mode. */
+  readonly writeStdout: (text: StdoutText) => Effect.Effect<void>;
+  /** Same text-only policy as writeStdout; always appends one newline when emitted. */
   readonly writeStdoutLine: CommandUXShape["writeStdout"];
 }
 
@@ -80,15 +92,44 @@ interface ManagedHooks<Flags, A, E> {
    * The executor waits for the hook to succeed before encoding or writing a machine result.
    */
   readonly onResultReady?: (result: A, context: ResultReadyContext) => Effect.Effect<void>;
+  /**
+   * v3 compatibility only: returns the exact stdout a shipped command wrote where standard
+   * delivery would change the bytes, or undefined for standard delivery. Runs after
+   * onResultReady; the executor does the write. Removed in v4.
+   * New commands use standard delivery.
+   *
+   * @deprecated Only for commands that shipped in v3. `tools/repo-policy.ts` lists the callers.
+   */
+  readonly onV3ResultEncode?: (result: A, context: V3ResultEncodeContext) => string | undefined;
 }
 
+export interface V3ResultEncodeContext {
+  /** The command's Output.format. With -o yaml --output-format stream-json, the quiet
+   * text layer supplies "text", so check outputFlag before branching on format. */
+  readonly format: OutputFormat;
+  /** The -o/--output value, when the invocation passed one. */
+  readonly outputFlag: (typeof GLOBAL_OUTPUT_FORMATS)[number] | undefined;
+}
+
+// Intersect with the defined values so an explicitly undefined reason adds no error.
+type DefinedReason<Reason> = Reason & ({} | null);
+
 type ResultSchema = Schema.Codec<unknown, unknown>;
-interface ManagedResult<S extends ResultSchema> {
+interface ManagedResult<S extends ResultSchema, Reason = unknown> {
   readonly output: S["Type"];
   readonly hookData?: unknown;
+  /** After delivery, fail with this reason in text mode or set exit code 1 in machine mode. */
+  readonly exitReason?: Reason | undefined;
 }
 
 type ProjectRef = string | Option.Option<string> | { readonly projectRef: string };
+
+const projectRefOf = (project: ProjectRef): Option.Option<string> =>
+  typeof project === "string"
+    ? Option.some(project)
+    : Option.isOption(project)
+      ? project
+      : Option.some(project.projectRef);
 
 type Handler<Flags, Project extends ProjectRef, A, E, R, PE, PR> =
   | {
@@ -109,43 +150,17 @@ type Declaration<
   R,
   PE,
   PR,
-> = Handler<Flags, Project, A, E, R, PE, PR> & {
+  Reason,
+> = Handler<Flags, Project, A & ManagedResult<S, Reason>, E, R, PE, PR> & {
   readonly output: S;
   readonly config: Readonly<Record<string, Param.Any>>;
   readonly hooks?: ManagedHooks<Flags, NoInfer<A>, E>;
 };
 
-type LegacyDeclaration<Flags, Project extends ProjectRef, E, R, PE, PR> = Handler<
-  Flags,
-  Project,
-  unknown,
-  E,
-  R,
-  PE,
-  PR
-> & {
-  readonly output?: never;
-  readonly hooks?: never;
-  // Legacy commands recognize parser aliases without opting into choice disclosure.
-  readonly config?: Readonly<Record<string, Param.Any>>;
-};
-
-type ExecutionDeclaration<
-  Flags,
-  Project extends ProjectRef,
-  S extends ResultSchema,
-  A extends ManagedResult<S>,
-  E,
-  R,
-  PE,
-  PR,
-> =
-  | (Declaration<Flags, Project, S, A, E, R, PE, PR> & { readonly owner: "executor" })
-  | (LegacyDeclaration<Flags, Project, E, R, PE, PR> & { readonly owner: "handler" });
+type ProjectTrackingServices<Resolve> = Resolve extends undefined ? never : LinkedProjectCache;
 
 type ExecutionServices =
   | Output
-  | LinkedProjectCache
   | TelemetryState
   | Analytics
   | CommandRuntime
@@ -165,16 +180,27 @@ interface CommandExecutorShape {
     LR,
     PE = never,
     PR = never,
+    Resolve = undefined,
+    Reason = never,
   >(
-    declaration: ExecutionDeclaration<Flags, Project, S, A, E, R, PE, PR>,
+    declaration: Declaration<Flags, Project, S, A, E, R, PE, PR, Reason> & {
+      readonly resolveProject?: Resolve;
+    },
     flags: Flags,
     required: Layer.Layer<LA, LE, LR>,
   ) => Effect.Effect<
     void,
-    E | PE | LE | InvalidOutputFormatError | RemovedSurfaceError,
-    | Exclude<Exclude<Exclude<Exclude<R | PR, CommandUX>, CommandProject>, Scope.Scope>, LA>
+    | E
+    | DefinedReason<Reason>
+    | PE
+    | LE
+    | UnsupportedOutputFlagError
+    | InvalidOutputFormatError
+    | RemovedSurfaceError,
+    | Exclude<Exclude<Exclude<R | PR, CommandUX>, Scope.Scope>, LA>
     | LR
     | ExecutionServices
+    | ProjectTrackingServices<Resolve>
   >;
 }
 
@@ -187,8 +213,12 @@ const isMachine = (output: Output["Service"]) => output.format !== "text";
 // TODO(CLI-3186): Share stderr and task primitives with Output. Until then, delegate to
 // Output so messages pause the same spinner that legacy commands use.
 const commandUX = (output: Output["Service"]): CommandUXShape => {
-  const writeStdout: CommandUXShape["writeStdout"] = (text) =>
-    isMachine(output) ? Effect.void : output.raw(text);
+  const writeText = (text: StdoutText, suffix: string) =>
+    isMachine(output)
+      ? Effect.void
+      : typeof text === "string"
+        ? output.raw(text + suffix)
+        : Effect.suspend(() => output.raw(text() + suffix));
   const writeStderr: CommandUXShape["writeStderr"] = (text, options) =>
     options?.suppressInMachineMode && isMachine(output) ? Effect.void : output.raw(text, "stderr");
   return {
@@ -218,8 +248,8 @@ const commandUX = (output: Output["Service"]): CommandUXShape => {
             const { headers, rows } = build();
             return output.raw(renderGlamourTable(headers, rows));
           }),
-    writeStdout,
-    writeStdoutLine: (text) => writeStdout(`${text}\n`),
+    writeStdout: (text) => writeText(text, ""),
+    writeStdoutLine: (text) => writeText(text, "\n"),
     writeStderr,
     writeStderrLine: (text, options) => writeStderr(`${text}\n`, options),
   };
@@ -232,6 +262,7 @@ const flushTelemetry = bestEffort(TelemetryState.use((state) => state.flush));
 const run: CommandExecutorShape["run"] = (declaration, flags, required) =>
   Effect.gen(function* () {
     const requiredScope = yield* Scope.fork(yield* Scope.Scope);
+    const telemetry = { flags, config: declaration.config };
     // Acquire before instrumentation, as with Command.provide. Do not borrow a memoized scope
     // that could retain a required layer past the delivery boundary.
     const onFlagsParsed = declaration.hooks?.onFlagsParsed;
@@ -242,81 +273,64 @@ const run: CommandExecutorShape["run"] = (declaration, flags, required) =>
       parsed && Exit.isFailure(parsed)
         ? Effect.failCause(parsed.cause)
         : Effect.succeed(
-            yield* Layer.buildWithMemoMap(required, Layer.makeMemoMapUnsafe(), requiredScope),
+            yield* Layer.buildWithMemoMap(required, Layer.makeMemoMapUnsafe(), requiredScope).pipe(
+              Effect.tapCause((cause) => recordFailureBeforeHandler(cause, telemetry)),
+            ),
           );
     const output = yield* Output;
-    const cache = yield* LinkedProjectCache;
+    // The conditional requirement applies only to declarations with a resolver. Keep the
+    // cache outside the required scope, since completion runs after that scope closes.
+    const cache = declaration.resolveProject
+      ? Option.getOrUndefined(yield* Effect.serviceOption(LinkedProjectCache))
+      : undefined;
     const ux = commandUX(output);
-    let finalize: Effect.Effect<void, never, TelemetryState> = Effect.void;
+    let finalize: Effect.Effect<void> = Effect.void;
     let beforeFailure: Effect.Effect<void> = Effect.void;
-    let registeredProject: string | undefined;
-    const register = (ref: string) =>
-      Effect.sync(() => {
-        registeredProject = ref;
-      });
-    const cacheProject = (ref: string) => bestEffort(Effect.suspend(() => cache.cache(ref)));
-    const cacheRegisteredProject = Effect.suspend(() => {
-      const ref = registeredProject;
-      registeredProject = undefined;
-      return ref === undefined ? Effect.void : cacheProject(ref);
-    }).pipe(Effect.uninterruptible);
+    const cacheProject = (cache: LinkedProjectCache["Service"], ref: string) =>
+      bestEffort(Effect.suspend(() => cache.cache(ref)));
     const start = <A, E, R>(
       handler: () => Effect.Effect<A, E, R>,
-      project: Option.Option<string>,
+      declared?: { readonly ref: string; readonly cache: LinkedProjectCache["Service"] },
     ) =>
-      Effect.suspend(() => {
-        beforeFailure = Option.isSome(project) ? Effect.void : cacheRegisteredProject;
-        const cacheRef = Option.isSome(project)
-          ? cacheProject(project.value)
-          : cacheRegisteredProject;
-        finalize =
-          declaration.owner === "handler"
-            ? cacheRef.pipe(Effect.ensuring(flushTelemetry))
-            : cacheRef;
-        return handler();
+      Effect.gen(function* () {
+        const tracking = declared ? Option.none() : yield* Effect.serviceOption(CommandProject);
+        const cacheRegisteredProject = Option.match(tracking, {
+          onNone: () => Effect.void,
+          onSome: (project) =>
+            project.take.pipe(
+              Effect.flatMap((ref) =>
+                ref === undefined ? Effect.void : cacheProject(project, ref),
+              ),
+              Effect.uninterruptible,
+            ),
+        });
+        beforeFailure = cacheRegisteredProject;
+        finalize = declared ? cacheProject(declared.cache, declared.ref) : cacheRegisteredProject;
+        return yield* handler();
       });
     const execute = <Project extends ProjectRef, A, E, R, PE, PR>(
       declaration: Handler<typeof flags, Project, A, E, R, PE, PR>,
     ) =>
       Effect.gen(function* () {
+        yield* rejectUnsupportedOutputFlag;
         if (!declaration.resolveProject) {
-          return yield* start(() => declaration.handler(flags), Option.none());
+          return yield* start(() => declaration.handler(flags));
         }
+        if (!cache) return yield* Effect.die("LinkedProjectCache missing for project command");
         const project = yield* declaration.resolveProject(flags);
+        const ref = projectRefOf(project);
         return yield* start(
           () => declaration.handler(flags, project),
-          typeof project === "string"
-            ? Option.some(project)
-            : Option.isOption(project)
-              ? project
-              : Option.some(project.projectRef),
+          Option.isSome(ref) ? { ref: ref.value, cache } : undefined,
         );
-      }).pipe(
-        Effect.provideService(CommandUX, ux),
-        Effect.provideService(CommandProject, { register }),
-        Effect.scoped,
-        (operation) =>
-          Effect.flatMap(services, (context) => Effect.provideContext(operation, context)),
+      }).pipe(Effect.provideService(CommandUX, ux), Effect.scoped, (operation) =>
+        Effect.flatMap(services, (context) => Effect.provideContext(operation, context)),
       );
     const instrument = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
       operation.pipe(
         Effect.ensuring(Effect.suspend(() => finalize)),
-        withCommandTelemetry({
-          flags,
-          ...(declaration.owner === "executor"
-            ? { config: declaration.config }
-            : { aliasConfig: declaration.config }),
-        }),
+        withCommandTelemetry(telemetry),
       );
-
-    if (declaration.owner === "handler") {
-      // Legacy writes do not mark a terminal attempt: the runner owns unhandled failures.
-      return yield* instrument(execute(declaration)).pipe(
-        withJsonErrorHandling,
-        Scope.use(requiredScope),
-        Effect.asVoid,
-      );
-    }
 
     const response = yield* TerminalResponse;
     const attempted = yield* Ref.make(false);
@@ -348,11 +362,23 @@ const run: CommandExecutorShape["run"] = (declaration, flags, required) =>
           },
         });
       }
-      if (isMachine(output)) {
+      const outputFlag = yield* Effect.serviceOption(OutputFlag);
+      const raw = declaration.hooks?.onV3ResultEncode?.(result, {
+        format: output.format,
+        outputFlag: Option.getOrUndefined(Option.flatten(outputFlag)),
+      });
+      if (raw !== undefined) {
+        yield* writeTerminal(() => output.raw(raw));
+      } else if (isMachine(output)) {
         const encoded = yield* Schema.encodeEffect(declaration.output)(result.output).pipe(
           Effect.orDie,
         );
         yield* writeTerminal(() => output.result(encoded));
+      }
+      const { exitReason } = result;
+      if (exitReason !== undefined) {
+        if (!isMachine(output)) return yield* Effect.fail(exitReason);
+        yield* (yield* ProcessControl).setExitCode(1);
       }
     }).pipe(
       Effect.tapCause((cause) =>
@@ -363,8 +389,12 @@ const run: CommandExecutorShape["run"] = (declaration, flags, required) =>
           if (isMachine(output) && !Cause.hasDies(cause) && !Cause.hasInterrupts(cause)) {
             const typed = Cause.findErrorOption(cause);
             if (Option.isSome(typed)) {
+              const error = typed.value;
+              if (isMissingLoginError(error) && (yield* agentDetected)) {
+                yield* emitAgentSignupHint({ error });
+              }
               return yield* ignoreStdoutClosed(
-                writeTerminal(() => output.fail(normalizeCliError(typed.value))),
+                writeTerminal(() => output.fail(normalizeCliError(error))),
               );
             }
           }
@@ -387,10 +417,7 @@ const run: CommandExecutorShape["run"] = (declaration, flags, required) =>
         ),
       ),
     );
-  }).pipe(
-    Effect.scoped,
-    Effect.ensuring(declaration.owner === "executor" ? flushTelemetry : Effect.void),
-  );
+  }).pipe(Effect.scoped, Effect.ensuring(flushTelemetry));
 
 export const commandExecutorLayer = Layer.succeed(CommandExecutor, { run });
 
@@ -414,43 +441,22 @@ export const withManagedHandler = <
   CR,
   PE = never,
   PR = never,
+  Resolve = undefined,
+  Reason = never,
 >(
-  declaration: Declaration<Flags, Project, S, A, E, R, PE, PR> & {
+  declaration: Declaration<Flags, Project, S, A, E, R, PE, PR, Reason> & {
+    readonly resolveProject?: Resolve;
     readonly runtime: ExecutionRuntime<LA, LE, LR, CA, CE, CR>;
   },
 ) =>
   flow(
     Command.withHandler((flags: Flags) =>
       CommandExecutor.use((executor) =>
-        executor.run({ ...declaration, owner: "executor" }, flags, declaration.runtime.required),
-      ),
-    ),
-    Command.provide(declaration.runtime.completion),
-  );
-
-/** Run a handler that owns its output without delivering an executor result. */
-export const withLegacyOutputHandler = <
-  Flags extends Record<string, unknown>,
-  Project extends ProjectRef,
-  E,
-  R,
-  LA,
-  LE,
-  LR,
-  CA,
-  CE,
-  CR,
-  PE = never,
-  PR = never,
->(
-  declaration: LegacyDeclaration<Flags, Project, E, R, PE, PR> & {
-    readonly runtime: ExecutionRuntime<LA, LE, LR, CA, CE, CR>;
-  },
-) =>
-  flow(
-    Command.withHandler((flags: Flags) =>
-      CommandExecutor.use((executor) =>
-        executor.run({ ...declaration, owner: "handler" }, flags, declaration.runtime.required),
+        executor.run<Flags, Project, S, A, E, R, LA, LE, LR, PE, PR, Resolve, Reason>(
+          declaration,
+          flags,
+          declaration.runtime.required,
+        ),
       ),
     ),
     Command.provide(declaration.runtime.completion),
