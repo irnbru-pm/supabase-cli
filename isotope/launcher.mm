@@ -29,7 +29,7 @@ static NSData *exchange(NSData *payload) {
 
     if (!peer || irnbru_require_helper(peer)) return nil;
     xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
-        if (xpc_get_type(event) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool(event, "review")) fprintf(stderr, "IrnBru: human approval required\n");
+        if (xpc_get_type(event) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool(event, "review")) fprintf(stderr, "irnbru: human approval requested, waiting for response…\n");
     });
     xpc_connection_activate(peer);
     xpc_object_t message = xpc_dictionary_create_empty();
