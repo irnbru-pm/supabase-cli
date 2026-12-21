@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
     previous = pkg.read_bytes()
     try:
         fields = json.loads(previous)
-        fields['version'] = version.split('-')[0]
+        fields['version'] = version.split('+')[0]
         pkg.write_text(json.dumps(fields))
         run('bun', 'scripts/build-binary.ts', cwd=cli)
     finally:
@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
     run('clang++','-std=c++17','-fobjc-arc','-framework','Foundation','-framework','Security',
         f'-DTOOL="{tool}"',f'-DBUNDLE="{name}"','-D'+tool.upper(),src/'launcher.mm','-o',mac/tool)
     (contents/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier='dev.mxcl.irnbru.'+tool,
-        CFBundleExecutable=tool,CFBundlePackageType='APPL',CFBundleVersion=version.split('-')[0], CFBundleShortVersionString=version)))
+        CFBundleExecutable=tool,CFBundlePackageType='APPL',CFBundleVersion=version.split('+')[0], CFBundleShortVersionString=version)))
     sign(worker, 'dev.mxcl.irnbru.' + tool + '.worker')
     sign(bundle)
     run('codesign','--verify','--deep','--strict',bundle)
