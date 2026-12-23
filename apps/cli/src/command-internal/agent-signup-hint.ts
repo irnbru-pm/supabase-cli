@@ -8,11 +8,13 @@ import {
 } from "../shared/telemetry/relay-login-arm.service.ts";
 import { emitNudge } from "./nudge.ts";
 import { dashboardUrl } from "./profile.ts";
+import { appendPathWithoutCredentials } from "./append-path-without-credentials.ts";
 
 const MISSING_LOGIN_TAGS: ReadonlySet<string> = new Set([
   "AccessTokenRequiredError",
   "DbAdvisorsNotLoggedInError",
   "DbQueryLoginRequiredError",
+  "LoginMissingTokenError",
   "SsoAccessTokenError",
 ]);
 
@@ -52,16 +54,15 @@ export const resolveRelayArmForHint = Effect.fnUntraced(function* (options: {
 }) {
   const { error } = options;
   if (!Predicate.isObject(error) || relayArms.has(error)) return;
+  if (missingLoginError(error)?._tag === "LoginMissingTokenError") return;
   relayArms.set(error, yield* readRelayArmForHint);
 });
 
-const signUpUrl = (dashboard: string): string => {
-  const url = URL.canParse(dashboard) ? new URL(dashboard) : new URL(dashboardUrl("supabase"));
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}/sign-up`;
-  url.username = "";
-  url.password = "";
-  return url.href;
-};
+const signUpUrl = (dashboard: string): string =>
+  appendPathWithoutCredentials(
+    URL.canParse(dashboard) ? dashboard : dashboardUrl("supabase"),
+    "sign-up",
+  );
 
 /** Does not check agent mode: callers must, or humans see the hint. */
 export const emitAgentSignupHint = Effect.fnUntraced(function* (options: {
@@ -76,12 +77,6 @@ export const emitAgentSignupHint = Effect.fnUntraced(function* (options: {
   const settings = Option.getOrUndefined(yield* Effect.serviceOption(CommandSettings));
   const profile =
     typeof stamped?.profile === "string" ? stamped.profile : (settings?.profile ?? "supabase");
-  const dashboard =
-    typeof stamped?.dashboardUrl === "string"
-      ? stamped.dashboardUrl
-      : typeof stamped?.profile === "string"
-        ? dashboardUrl(stamped.profile)
-        : (settings?.dashboardUrl ?? dashboardUrl(profile));
   const source =
     typeof stamped?.profileSource === "string"
       ? stamped.profileSource
@@ -97,6 +92,22 @@ export const emitAgentSignupHint = Effect.fnUntraced(function* (options: {
       : profile === "supabase" && !envNamesProfile
         ? "`supabase login`"
         : `\`supabase login --profile ${profile}\``;
+  if (stamped?._tag === "LoginMissingTokenError") {
+    yield* emitNudge(
+      [
+        "You can't log in for your human. If commands that use your Supabase account (like `supabase projects list`) already work, you're logged in and can carry on. Otherwise stop and:",
+        `  1. Ask them to run ${login} in their own terminal`,
+        "  2. Continue once they tell you they are logged in",
+      ].join("\n"),
+    ).pipe(Effect.catchDefect(() => Effect.void));
+    return;
+  }
+  const dashboard =
+    typeof stamped?.dashboardUrl === "string"
+      ? stamped.dashboardUrl
+      : typeof stamped?.profile === "string"
+        ? dashboardUrl(stamped.profile)
+        : (settings?.dashboardUrl ?? dashboardUrl(profile));
   const arm =
     Predicate.isObject(error) && relayArms.has(error)
       ? relayArms.get(error)
